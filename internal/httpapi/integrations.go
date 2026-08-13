@@ -31,6 +31,7 @@ func (s *Server) handleGitHubConnection(w http.ResponseWriter, r *http.Request) 
 			"configuration_error":    "GitHub connector pairing is required",
 			"connected":              false,
 			"private_key_configured": false,
+			"setup_url":              s.githubManaged.SetupRedirectURL(),
 			"installations":          []any{},
 		}})
 		return
@@ -70,6 +71,7 @@ func (s *Server) handleManagedGitHubConnection(w http.ResponseWriter, r *http.Re
 		"configuration_error":    status.Message,
 		"connected":              status.State == "connected" && len(installations) > 0,
 		"private_key_configured": false,
+		"setup_url":              s.githubManaged.SetupRedirectURL(),
 		"installations":          installations,
 		"account_login":          status.AccountLogin,
 	}})
@@ -113,6 +115,24 @@ func (s *Server) handleGitHubInstall(w http.ResponseWriter, r *http.Request) {
 		"expires_in": session.ExpiresIn,
 		"return_url": returnURL,
 	}})
+}
+
+func (s *Server) handleGitHubSetup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Only GET is supported.")
+		return
+	}
+	if !s.githubManaged.PairingConfigured() {
+		writeError(w, http.StatusServiceUnavailable, "GITHUB_CONNECTOR_UNAVAILABLE", s.githubManaged.ConfigurationError())
+		return
+	}
+	// 旧 GitHub App 的 Setup URL 指向 NAS；此处把安装回调参数原样透传给拥有私钥的 Connector，
+	// 由 Connector 校验 state、installation 归属并完成连接。Go 不做任何安全校验。
+	target := s.githubManaged.SetupRedirectURL()
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func (s *Server) handleGitHubPairingStatus(w http.ResponseWriter, r *http.Request) {

@@ -292,6 +292,15 @@ final class Database
     }
 
     /** @return array<string,mixed>|null */
+    public function findSession(string $stateHash): ?array
+    {
+        $statement = $this->pdo->prepare('SELECT * FROM github_connect_sessions WHERE state_hash = :state_hash AND status = \'pending\' AND expires_at > :now LIMIT 1');
+        $statement->execute(['state_hash' => $stateHash, 'now' => gmdate('c')]);
+        $row = $statement->fetch();
+        return is_array($row) ? $row : null;
+    }
+
+    /** @return array<string,mixed>|null */
     public function consumeSession(string $stateHash): ?array
     {
         $this->pdo->beginTransaction();

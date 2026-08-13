@@ -58,6 +58,10 @@ final class HttpApp
                 $this->callback();
                 return;
             }
+            if ($method === 'GET' && $path === '/github/setup') {
+                $this->setupCallback();
+                return;
+            }
 
             if (preg_match('#^/v1/instances/([^/]+)/github/(sessions|status|repositories)(?:/(.*))?$#', $path, $matches) === 1) {
                 $instanceId = rawurldecode($matches[1]);
@@ -239,9 +243,7 @@ final class HttpApp
             $this->json(400, ['error' => ['code' => 'INVALID_CALLBACK', 'message' => 'GitHub callback parameters are incomplete.']]);
             return;
         }
-        $stateHash = hash('sha256', $state);
-        $pairingSession = $this->database->findPairingSession($stateHash);
-        $session = $pairingSession ?? $this->database->consumeSession($stateHash);
+        $session = $this->resolvePendingSession($state, $isPairing);
         if ($session === null) {
             $this->json(400, ['error' => ['code' => 'INVALID_STATE', 'message' => 'The GitHub connection state is invalid or expired.']]);
             return;
@@ -257,9 +259,86 @@ final class HttpApp
             throw new RuntimeException('GitHub installation verification failed.');
         }
         $appInstallation = $this->github->appInstallation($installationId);
-        $account = is_array($appInstallation['account'] ?? null) ? $appInstallation['account'] : [];
+        $this->completeInstallation($session, $isPairing, $installationId, $appInstallation, $state);
+    }
+
+    /**
+     * 旧 Setup URL 回调：兼容有/无 OAuth code 的安装回调。
+     * 无 code 时用 GitHub App JWT (appInstallation) 校验 installation 归属，
+     * 不放宽 state 单次消耗与 return_url 白名单。
+     */
+    private function setupCallback(): void
+    {
+        $state = trim((string) ($_GET['state'] ?? ''));
+        $code = trim((string) ($_GET['code'] ?? ''));
+        $installationId = filter_var($_GET['installation_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $setupAction = strtolower(trim((string) ($_GET['setup_action'] ?? 'install')));
+
+        // request 动作：用户尚未安装，GitHub 通常不附带 installation_id。回到安装入口。
+        if ($setupAction === 'request' || !is_int($installationId)) {
+            header('Location: ' . $this->github->authorizationUrl(''), true, 302);
+            return;
+        }
+        // 仅接受安装与更新；卸载等动作不在此处理。
+        if ($setupAction !== 'install' && $setupAction !== 'update') {
+            $this->json(400, ['error' => ['code' => 'UNSUPPORTED_SETUP_ACTION', 'message' => 'This setup action is not supported.']]);
+            return;
+        }
+        if ($state === '') {
+            $this->json(400, ['error' => ['code' => 'INVALID_CALLBACK', 'message' => 'GitHub callback parameters are incomplete.']]);
+            return;
+        }
+
+        // 非消耗式确认 state 有效，校验 installation 通过后再消耗，避免失败导致会话被白白消耗。
+        $session = $this->resolvePendingSession($state, $isPairing);
+        if ($session === null) {
+            $this->json(400, ['error' => ['code' => 'INVALID_STATE', 'message' => 'The GitHub connection state is invalid or expired.']]);
+            return;
+        }
+        if ($code !== '') {
+            // 有 code：走与 /github/callback 一致的 OAuth 验证路径。
+            $tokens = $this->github->exchangeCode($code);
+            $userToken = (string) ($tokens['access_token'] ?? '');
+            if ($userToken === '') {
+                throw new RuntimeException('GitHub did not return an OAuth access token.');
+            }
+            $this->github->authenticatedUser($userToken);
+            $userInstallation = $this->github->userInstallation($userToken, $installationId);
+            if ((int) ($userInstallation['id'] ?? 0) !== $installationId) {
+                throw new RuntimeException('GitHub installation verification failed.');
+            }
+        }
+        // 无 code：仅靠 appInstallation(JWT) 校验 installation 归属本 App。
+        $appInstallation = $this->github->appInstallation($installationId);
+        $this->completeInstallation($session, $isPairing, $installationId, $appInstallation, $state);
+    }
+
+    /**
+     * 非消耗式查找待完成会话：优先配对会话，其次托管会话。$isPairing 标识来源。
+     * 实际消耗在 completeInstallation 内进行，确保 installation 校验通过后才单次消耗。
+     *
+     * @return array<string,mixed>|null
+     */
+    private function resolvePendingSession(string $state, bool &$isPairing): ?array
+    {
+        $stateHash = hash('sha256', $state);
+        $pairingSession = $this->database->findPairingSession($stateHash);
+        if ($pairingSession !== null) {
+            $isPairing = true;
+            return $pairingSession;
+        }
+        $isPairing = false;
+        return $this->database->findSession($stateHash);
+    }
+
+    /**
+     * 完成连接：单次消耗会话、写入 installation 元数据，配对模式授权会话并重定向，
+     * 托管模式重定向到 return_url。
+     */
+    private function completeInstallation(array $session, bool $isPairing, int $installationId, array $appInstallation, string $state): void
+    {
         $instanceId = (string) $session['instance_id'];
-        $isPairing = $pairingSession !== null;
+        $account = is_array($appInstallation['account'] ?? null) ? $appInstallation['account'] : [];
         if ($isPairing) {
             $credential = $this->config->pairingCredential($instanceId, $state);
             if ($this->database->findInstance($instanceId) === null) {
@@ -267,12 +346,18 @@ final class HttpApp
             } else {
                 $this->database->updateInstanceCredential($instanceId, hash('sha256', $credential));
             }
+        } else {
+            // 托管会话在此单次消耗（pending → consumed），保证不可重放。
+            if ($this->database->consumeSession(hash('sha256', $state)) === null) {
+                $this->json(400, ['error' => ['code' => 'INVALID_STATE', 'message' => 'The GitHub connection state is invalid or expired.']]);
+                return;
+            }
         }
         $this->database->saveInstallation([
             'id' => self::randomToken(18),
             'instance_id' => $instanceId,
             'github_installation_id' => $installationId,
-            'account_login' => (string) ($account['login'] ?? $userInstallation['account']['login'] ?? 'unknown'),
+            'account_login' => (string) ($account['login'] ?? 'unknown'),
             'account_type' => (string) ($account['type'] ?? 'User'),
             'repository_selection' => (string) ($appInstallation['repository_selection'] ?? 'selected'),
             'permissions' => is_array($appInstallation['permissions'] ?? null) ? $appInstallation['permissions'] : [],

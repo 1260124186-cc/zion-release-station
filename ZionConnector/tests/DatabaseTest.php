@@ -37,6 +37,24 @@ final class DatabaseTest extends TestCase
         self::assertNull($database->consumeSession(hash('sha256', 'state')));
     }
 
+    public function testFindSessionIsNonConsumingSoSetupCallbackCanVerifyBeforeConsume(): void
+    {
+        $database = new Database($this->path);
+        $database->migrate();
+        $database->createInstance('nas-001', 'lic-001', hash('sha256', 'secret'), 'nas.example.com');
+        $stateHash = hash('sha256', 'setup-state');
+
+        $database->createSession('session-002', 'nas-001', $stateHash, 'https://nas.example.com/releasestation/?github=connected', gmdate('c', time() + 600));
+
+        // findSession 不消耗会话，重复查找仍可命中，供 setupCallback 先校验 installation 再 consume。
+        self::assertNotNull($database->findSession($stateHash));
+        self::assertNotNull($database->findSession($stateHash));
+
+        // 校验通过后才单次消耗，消耗后不可再用。
+        self::assertNotNull($database->consumeSession($stateHash));
+        self::assertNull($database->findSession($stateHash));
+    }
+
     public function testPairingSessionIsAuthorizedAndConsumedOnce(): void
     {
         $database = new Database($this->path);

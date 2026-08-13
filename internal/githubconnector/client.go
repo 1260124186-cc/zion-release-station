@@ -94,6 +94,12 @@ func (c *Client) PairingConfigured() bool {
 	return c.baseURL != "" && c.instanceID != ""
 }
 
+// SetupRedirectURL 返回 Connector 的旧 Setup URL 回调地址。ReleaseStation 把
+// 旧 GitHub App 指向 NAS 的 setup 回调透传到这里，由拥有私钥的 Connector 完成校验。
+func (c *Client) SetupRedirectURL() string {
+	return c.baseURLValue() + "/github/setup"
+}
+
 func (c *Client) SetCredential(token string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

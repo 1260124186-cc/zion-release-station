@@ -299,3 +299,48 @@ func TestManualSiteAPIAutoDetectsFrameworkAndSavesRepository(t *testing.T) {
 		t.Fatalf("unexpected manual site response: %d %q", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestGitHubSetupRedirectsToConnectorWithOriginalQuery(t *testing.T) {
+	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "releasestation.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	defer db.Close()
+
+	server := NewServer(config.Config{
+		WebRoot:            t.TempDir(),
+		Version:            "0.1.0-test",
+		GitHubConnectorURL: "https://connector.example.com",
+		InstanceID:         "test-instance",
+	}, db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/releasestation/api/v1/integrations/github/setup?installation_id=42&setup_action=install&state=secret-state", nil)
+	server.http.Handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect, got %d %q", recorder.Code, recorder.Body.String())
+	}
+	location := recorder.Header().Get("Location")
+	if location != "https://connector.example.com/github/setup?installation_id=42&setup_action=install&state=secret-state" {
+		t.Fatalf("unexpected redirect location: %q", location)
+	}
+}
+
+func TestGitHubSetupReturnsUnavailableWhenConnectorNotConfigured(t *testing.T) {
+	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "releasestation.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	defer db.Close()
+
+	server := NewServer(config.Config{WebRoot: t.TempDir(), Version: "0.1.0-test"}, db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/releasestation/api/v1/integrations/github/setup?installation_id=42&setup_action=install&state=secret-state", nil)
+	server.http.Handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), `"GITHUB_CONNECTOR_UNAVAILABLE"`) {
+		t.Fatalf("expected 503 unavailable, got %d %q", recorder.Code, recorder.Body.String())
+	}
+}
